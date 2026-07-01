@@ -1,0 +1,378 @@
+"""vscd_pipeline_adapter.py — Bridge between our pipeline's batch format and VSCDSystem.
+
+This module is the single glue layer between:
+  - **Our data pipeline** (`VSCDCD` / `build_loaders`) which delivers batches with
+    keys ``images (B,N,3,H,W)``, ``change_target (B,N,H,W)``, ``change_valid_mask (B,N,H,W)``.
+  - **VSCDSystem** which expects separate ``ref_frames (B,Tr,3,H,W)`` and
+    ``qry_frames (B,Tq,3,H,W)`` tensors, SAM-normalized, with ``ref_valid``/``qry_valid``.
+
+All callers (train script, eval wrapper, overfit notebook) import from here so the
+conversion logic lives in exactly one place.
+
+Usage
+-----
+::
+
+    from cd_baselines.VSCD.vscd_pipeline_adapter import (
+        build_vscd_system,
+        our_batch_to_vscd_inputs,
+        vscd_logits_to_change_maps,
+        VSCDEvalWrapper,
+        SAM_ROOT,
+        SAM_CKPT,
+    )
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Dict, List, Optional, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+# ---------------------------------------------------------------------------
+# Path bootstrap — add VSCD src + SAM so they are importable.
+# ---------------------------------------------------------------------------
+_HERE = Path(__file__).resolve().parent
+
+_VSCD_SRC = _HERE / "src"
+if str(_VSCD_SRC) not in sys.path:
+    sys.path.insert(0, str(_VSCD_SRC))
+
+SAM_ROOT = "/home/multyxu/Projects/segment-anything"
+SAM_CKPT = "/home/multyxu/Projects/segment-anything/checkpoints/sam_vit_b_01ec64.pth"
+
+if SAM_ROOT not in sys.path:
+    sys.path.insert(0, SAM_ROOT)
+
+# SAM mean/std used by the original VSCD dataset loader.
+_SAM_MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 1, 3, 1, 1)
+_SAM_STD  = torch.tensor([0.229, 0.224, 0.225]).view(1, 1, 3, 1, 1)
+
+# ---------------------------------------------------------------------------
+# Default config factory
+# ---------------------------------------------------------------------------
+
+def make_vscd_cfg(**overrides) -> SimpleNamespace:
+    """Build a TrainConfig-compatible namespace for VSCDSystem.
+
+    Our pipeline uses `num_frames_fixed=8` (8 ref + 8 qry = N=16).
+    The original VSCD default is 32; we change it here.
+
+    All keys match the fields of `vscd.train.TrainConfig`.
+    """
+    defaults = dict(
+        # SAM
+        sam_root=SAM_ROOT,
+        sam_ckpt=SAM_CKPT,
+        # Architecture
+        model_type="vit_b",
+        img_size=1024,
+        patch_hw=64,
+        num_frames_fixed=8,
+        backbone_chunk=2,
+        use_at=True,
+        no_at=False,
+        mixer_layers=1,
+        mixer_heads=8,
+        # Frame selection / alignment
+        max_msp_len=5,
+        diag_delta=2,
+        min_msp_len=2,
+        logit_tau=-1e9,
+        softmax_temp=0.5,
+        # Patch matching
+        local_k=5,
+        topk_ref_per_t=4,
+        max_ref_cands_per_t=6,
+        no_unfold=False,
+        use_unfold=True,    # inverse of no_unfold; VSCDSystem reads this directly
+        cp=1.0,
+        c=1.0,
+        no_cf=False,
+        no_csp=False,
+        use_cf=True,
+        use_csp=True,
+        # Training
+        lr=1e-4,
+        weight_decay=0.05,
+        grad_clip=1.0,
+        amp=True,
+        val_thr=0.5,
+        # Data (not used by VSCDSystem itself, but kept for consistency)
+        data_root="/home/multyxu/Data/VSCD",
+        split_train="train",
+        split_val="test",
+        batch_size=1,
+        num_workers=0,
+        # Output
+        out_dir="./runs/vscd_baseline",
+        epochs=80,
+        resume="",
+    )
+    defaults.update(overrides)
+    # Derive flags that VSCDSystem reads directly.
+    defaults["use_at"]  = not defaults.get("no_at", False)
+    defaults["use_cf"]  = not defaults.get("no_cf", False)
+    defaults["use_csp"] = not defaults.get("no_csp", False)
+    defaults["use_unfold"] = not defaults.get("no_unfold", False)
+    return SimpleNamespace(**defaults)
+
+
+# ---------------------------------------------------------------------------
+# Build VSCDSystem
+# ---------------------------------------------------------------------------
+
+def build_vscd_system(
+    cfg: SimpleNamespace,
+    device: torch.device,
+    ckpt: Optional[str] = None,
+) -> nn.Module:
+    """Instantiate VSCDSystem and optionally load a checkpoint.
+
+    Args:
+        cfg:    namespace from :func:`make_vscd_cfg`.
+        device: target device.
+        ckpt:   path to a VSCD-format checkpoint dict or a bare state_dict.
+                If None, the model is freshly initialised (SAM backbone loaded
+                from ``cfg.sam_ckpt``).
+
+    Returns:
+        VSCDSystem on *device*.
+    """
+    from vscd.train import VSCDSystem, load_ckpt
+
+    model = VSCDSystem(cfg).to(device)
+
+    if ckpt is not None:
+        ckpt_path = str(ckpt)
+        load_ckpt(ckpt_path, model)
+
+    return model
+
+
+# ---------------------------------------------------------------------------
+# Batch-format adapter: our pipeline → VSCDSystem inputs
+# ---------------------------------------------------------------------------
+
+def our_batch_to_vscd_inputs(
+    batch: Dict[str, torch.Tensor],
+    query_order: str = "auto",
+    img_size: int = 1024,
+) -> Dict[str, torch.Tensor]:
+    """Convert a batch from our pipeline into the format expected by VSCDSystem.
+
+    Our pipeline delivers ``images (B,N,3,H,W)`` in [0,1] with N=2*T where the
+    first T slots are the reference session and the last T slots are the query
+    session (when ``random_order_swap=False``, i.e. eval).  During training with
+    ``random_order_swap=True`` the sessions can be in either order; ``query_order="auto"``
+    discovers the query slots by checking which slots have valid change masks.
+
+    Parameters
+    ----------
+    batch:
+        Dict with keys ``images``, ``change_target``, ``change_valid_mask``.
+    query_order:
+        ``"auto"`` — per-sample: query slots are those where
+        ``change_valid_mask[b,n].any()``.  Falls back to ``"last"`` if no valid
+        slot is found (e.g. all-invalid debug batch).
+        ``"last"`` — deterministic: last N//2 slots are query; first N//2 are ref.
+        Use ``"last"`` at eval time when ``random_order_swap=False``.
+    img_size:
+        Expected spatial size.  Frames that are already exactly ``img_size × img_size``
+        are **not** interpolated (the defensive resize only fires if the shape
+        doesn't match, e.g. during notebook experimentation).
+
+    Returns
+    -------
+    Dict with:
+        ref_frames   (B, Tr, 3, img_size, img_size) — SAM-normalized.
+        qry_frames   (B, Tq, 3, img_size, img_size) — SAM-normalized.
+        qry_masks    (B, Tq, 1, img_size, img_size) — float32 binary.
+        ref_valid    (B, Tr) bool — all True.
+        qry_valid    (B, Tq) bool — all True.
+        qry_idx      List[List[int]] — per-sample slot indices of the query frames.
+    """
+    images      = batch["images"]           # (B, N, 3, H, W)  float32 [0,1]
+    change_target = batch["change_target"]  # (B, N, H, W)
+    valid_mask  = batch["change_valid_mask"]  # (B, N, H, W) bool
+    B, N, C, H, W = images.shape
+    T = N // 2
+
+    # --- Defensive resize (no-op when the dataset is configured correctly) ---
+    if H != img_size or W != img_size:
+        images_4d = images.view(B * N, C, H, W)
+        images_4d = F.interpolate(images_4d, size=(img_size, img_size),
+                                  mode="bilinear", align_corners=False)
+        images = images_4d.view(B, N, C, img_size, img_size)
+        change_target = change_target.view(B * N, 1, H, W).float()
+        change_target = F.interpolate(change_target, size=(img_size, img_size),
+                                      mode="nearest")
+        change_target = change_target.view(B, N, img_size, img_size)
+        valid_mask = (
+            valid_mask.view(B * N, 1, H, W).float()
+        )
+        valid_mask = (
+            F.interpolate(valid_mask, size=(img_size, img_size), mode="nearest") > 0.5
+        )
+        valid_mask = valid_mask.view(B, N, img_size, img_size)
+        H, W = img_size, img_size
+
+    # --- SAM normalize: images are in [0, 1], convert to ImageNet stats ---
+    mean = _SAM_MEAN.to(images.device, images.dtype)
+    std  = _SAM_STD.to(images.device, images.dtype)
+    images_norm = (images - mean) / std  # (B, N, 3, H, W)
+
+    # --- Determine query/ref split per sample ---
+    qry_idx: List[List[int]] = []
+    ref_idx: List[List[int]] = []
+    for b in range(B):
+        if query_order == "auto":
+            q = [n for n in range(N) if valid_mask[b, n].any()]
+            if not q:
+                q = list(range(T, N))   # fallback: last T
+            r = [n for n in range(N) if n not in set(q)]
+        else:  # "last"
+            q = list(range(T, N))
+            r = list(range(T))
+        qry_idx.append(q)
+        ref_idx.append(r)
+
+    # All samples must have the same T for stacking (guaranteed by DynamicBatchSampler).
+    Tr = len(ref_idx[0])
+    Tq = len(qry_idx[0])
+
+    ref_frames = torch.stack(
+        [images_norm[b, ref_idx[b]] for b in range(B)], dim=0
+    )  # (B, Tr, 3, H, W)
+    qry_frames = torch.stack(
+        [images_norm[b, qry_idx[b]] for b in range(B)], dim=0
+    )  # (B, Tq, 3, H, W)
+    qry_masks = torch.stack(
+        [change_target[b, qry_idx[b]] for b in range(B)], dim=0
+    ).unsqueeze(2)  # (B, Tq, 1, H, W)
+
+    ref_valid = torch.ones(B, Tr, dtype=torch.bool, device=images.device)
+    qry_valid = torch.ones(B, Tq, dtype=torch.bool, device=images.device)
+
+    return {
+        "ref_frames": ref_frames,
+        "qry_frames": qry_frames,
+        "qry_masks":  qry_masks,
+        "ref_valid":  ref_valid,
+        "qry_valid":  qry_valid,
+        "qry_idx":    qry_idx,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Convert VSCDSystem outputs → our pipeline's change map format
+# ---------------------------------------------------------------------------
+
+def vscd_logits_to_change_maps(
+    outputs: Dict[str, torch.Tensor],
+    N: int,
+    qry_idx: List[List[int]],
+    target_hw: Optional[Tuple[int, int]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Convert ``outputs["Mfuse_logits"] (B, Tq, 1, H_pred, W_pred)`` to
+    ``change_logits`` and ``change_prob`` in ``(B, N, H, W)`` format.
+
+    Query slots are scattered to their original positions; reference slots are
+    filled with large-negative logits (→ prob ≈ 0).
+
+    Parameters
+    ----------
+    outputs:    VSCDSystem forward dict.
+    N:          Total frame count (ref + qry).
+    qry_idx:    Per-sample query slot indices, from :func:`our_batch_to_vscd_inputs`.
+    target_hw:  Optional ``(H, W)`` to resize predictions to (e.g. ``(512, 512)``
+                for metric computation).  If None, keeps the model's output resolution.
+
+    Returns
+    -------
+    change_logits   (B, N, H, W) float32
+    change_prob     (B, N, H, W) float32 — sigmoid of change_logits
+    """
+    Mfuse = outputs["Mfuse_logits"]  # (B, Tq, 1, H_pred, W_pred)
+    B, Tq, _, H_pred, W_pred = Mfuse.shape
+
+    if target_hw is not None:
+        H_out, W_out = target_hw
+        Mfuse_4d = Mfuse.view(B * Tq, 1, H_pred, W_pred)
+        Mfuse_4d = F.interpolate(Mfuse_4d, size=(H_out, W_out),
+                                 mode="bilinear", align_corners=False)
+        Mfuse = Mfuse_4d.view(B, Tq, 1, H_out, W_out)
+    else:
+        H_out, W_out = H_pred, W_pred
+
+    NEG_INF = torch.finfo(Mfuse.dtype).min
+    logits = Mfuse.new_full((B, N, H_out, W_out), NEG_INF)
+    for b in range(B):
+        for t, n in enumerate(qry_idx[b]):
+            logits[b, n] = Mfuse[b, t, 0]
+
+    prob = torch.sigmoid(logits)
+    return logits, prob
+
+
+# ---------------------------------------------------------------------------
+# Eval wrapper: model(images) → {change_prob, change_logits}
+# ---------------------------------------------------------------------------
+
+class VSCDEvalWrapper(nn.Module):
+    """Wraps VSCDSystem for use in our eval pipeline.
+
+    - Registered in MODEL_REGISTRY under ``"vscd"``.
+    - forward(images) assumes ``query_order="last"`` (eval with swap off).
+    - Returns ``change_prob (B,N,H,W)`` and ``change_logits (B,N,H,W)`` at the
+      model's native output resolution (1024×1024 for SAM ViT-B).
+    - Metric-resolution downsampling (e.g. 1024→512) is applied centrally by
+      ``val_epoch`` via its ``eval_resolution`` parameter.
+    """
+
+    def __init__(
+        self,
+        vscd_system: nn.Module,
+        num_frames_fixed: int = 8,
+        img_size: int = 1024,
+    ):
+        super().__init__()
+        self.vscd = vscd_system
+        self.num_frames_fixed = num_frames_fixed
+        self.img_size = img_size
+
+    def forward(self, images: torch.Tensor) -> Dict[str, torch.Tensor]:
+        B, N, C, H, W = images.shape
+        # Build a dummy batch dict so the adapter can split ref/qry.
+        # At eval time random_order_swap=False → query is always the last N//2 slots.
+        dummy_target = images.new_zeros(B, N, H, W)
+        dummy_valid  = images.new_zeros(B, N, H, W, dtype=torch.bool)
+        # Mark last T slots valid so query_order="last" path is taken.
+        T = N // 2
+        dummy_valid[:, T:] = True
+
+        batch = {
+            "images":             images,
+            "change_target":      dummy_target,
+            "change_valid_mask":  dummy_valid,
+        }
+        vscd_in = our_batch_to_vscd_inputs(batch, query_order="last",
+                                           img_size=self.img_size)
+
+        outputs = self.vscd(
+            vscd_in["ref_frames"],
+            vscd_in["qry_frames"],
+            ref_valid=vscd_in["ref_valid"],
+            qry_valid=vscd_in["qry_valid"],
+        )
+
+        change_logits, change_prob = vscd_logits_to_change_maps(
+            outputs, N, vscd_in["qry_idx"],
+            target_hw=None,  # keep native 1024; metric resize happens in val_epoch
+        )
+        return {"change_prob": change_prob, "change_logits": change_logits}

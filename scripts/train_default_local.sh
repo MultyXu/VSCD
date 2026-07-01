@@ -32,7 +32,7 @@ python -m vscd.train \
   --seed 0 \
   --batch_size 1 \
   --num_workers 2 \
-  --num_frames_fixed 32 \
+  --num_frames_fixed 16 \
   --backbone_chunk 2 \
   --amp \
   --topk_ref_per_t 4 \
