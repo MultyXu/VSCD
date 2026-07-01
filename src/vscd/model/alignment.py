@@ -56,7 +56,7 @@ class FrameAlignment(nn.Module):
         self,
         conv_hidden: int = 16,
         conv_layers: int = 2,
-        logit_tau: float = -1e9,
+        logit_tau: float = -1e6,
         diag_delta: int = 2,
         min_len: int = 2,
         max_len: int = 5,
@@ -120,9 +120,9 @@ class FrameAlignment(nn.Module):
     ) -> torch.Tensor:
         """Mask invalid query/reference entries before softmax."""
         if qry_valid is not None:
-            S = S.masked_fill((~qry_valid.bool()).unsqueeze(-1), -1e9)
+            S = S.masked_fill((~qry_valid.bool()).unsqueeze(-1), torch.finfo(S.dtype).min)
         if ref_valid is not None:
-            S = S.masked_fill((~ref_valid.bool()).unsqueeze(1), -1e9)
+            S = S.masked_fill((~ref_valid.bool()).unsqueeze(1), torch.finfo(S.dtype).min)
         return S
 
     def _build_msps_top1(

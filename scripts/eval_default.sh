@@ -17,7 +17,7 @@ SAM_CKPT=${SAM_CKPT:-/path/to/sam_vit_b_01ec64.pth}
 MODEL_CKPT=${MODEL_CKPT:-./runs/vscd_default/ckpt_best.pt}
 SAVE_DIR=${SAVE_DIR:-./outputs/eval_default}
 
-python -u eval.py \
+python -m vscd.eval \
   --data_root "${DATA_ROOT}" \
   --sam_root "${SAM_ROOT}" \
   --sam_ckpt "${SAM_CKPT}" \

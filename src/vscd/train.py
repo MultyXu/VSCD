@@ -35,7 +35,7 @@ from vscd.model.patch_matching import LocalPatchMatcher, PatchMatchConfig
 from vscd.model.decoder import ChangeMaskDecoder, ChangeDecoderConfig
 from vscd.model.fusion import FusionConfig, patch_confidence
 
-from loss import build_criterion
+from vscd.loss import build_criterion
 
 
 def set_seed(seed: int) -> None:
@@ -591,6 +591,7 @@ def main() -> None:
     ).to(device)
     optimizer = build_optimizer(model, cfg)
 
+    print(f"[INFO] Model trainable parameters: {sum(p.numel() for p in model.parameters() if p.requires_grad)}")
     start_epoch = 0
     if cfg.resume_ckpt:
         last_epoch = load_ckpt(cfg.resume_ckpt, model, optimizer if cfg.resume_optimizer else None)

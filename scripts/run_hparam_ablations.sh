@@ -18,7 +18,7 @@ OUT_BASE=${OUT_BASE:-./runs/hparam_ablations}
 run_exp() {
   local name="$1"
   shift
-  python -u train.py \
+  python -m vscd.train \
     --data_root "${DATA_ROOT}" \
     --sam_root "${SAM_ROOT}" \
     --sam_ckpt "${SAM_CKPT}" \
