@@ -157,7 +157,7 @@ class VSCDSequenceDataset(Dataset):
         if self.num_frames_fixed <= 0:
             raise ValueError("num_frames_fixed must be positive")
 
-        self.pairs = list(pairs) if pairs is not None else list(DEFAULT_PAIRS)
+        self.pairs = list(pairs) if pairs is not None else list(DEFAULT_PAIRS) # why only those pairs?
         self.W, self.H = int(img_wh[0]), int(img_wh[1])
         if self.W <= 0 or self.H <= 0:
             raise ValueError(f"img_wh must contain positive integers, got {img_wh}")
@@ -167,13 +167,13 @@ class VSCDSequenceDataset(Dataset):
         self.transforms = transforms
 
         self.return_full_query = bool(return_full_query)
-        self.full_query_stride = max(1, int(full_query_stride))
+        self.full_query_stride = max(1, int(full_query_stride)) # what is it?
         self.mask_pos_threshold = int(mask_pos_threshold)
         self.drop_query_without_mask = bool(drop_query_without_mask)
         self.max_ref_frames = max_ref_frames
         self.max_qry_frames = max_qry_frames
 
-        self.include_spaces = None
+        self.include_spaces = None # what is a space? a scene name?
         if include_spaces is not None:
             self.include_spaces = {str(name).strip() for name in include_spaces if str(name).strip()}
 
@@ -203,6 +203,20 @@ class VSCDSequenceDataset(Dataset):
         return valid_ids
 
     def _scan_items(self) -> List[Dict[str, Any]]:
+        """
+        Scan the dataset directory for valid (space, pair) items.
+        
+        Note (Multy): The problem is that each scene is only sampled once with a fixed number of frames. So it seems the training is not that much. 
+        Better to be able to do dynamic sampling of frames, but the problem is that if the frames don't cover the entire scene, two image sequence may not
+        have sufficient overlap to be able to detect the change. So the sampling should be done in a way that the frames are sampled from the same region of the scene.
+        
+        first pick a sequence of refernce frame, then pick a sequence of query frame that is close to the reference frame, and then sample the mask for the query frame.
+        
+        Ideally query images should be a subset of the reference images
+
+        Returns:
+            List[Dict[str, Any]]: _description_
+        """
         items: List[Dict[str, Any]] = []
 
         for space_dir in self._list_spaces():
@@ -220,7 +234,8 @@ class VSCDSequenceDataset(Dataset):
 
                 if len(ref_ids_all) == 0 or len(qry_ids_for_sampling) == 0:
                     continue
-
+                
+                # uniformly sample
                 ref_ids = _sample_ids_fixed_count(ref_ids_all, self.num_frames_fixed)
                 qry_ids = _sample_ids_fixed_count(qry_ids_for_sampling, self.num_frames_fixed)
 
@@ -308,7 +323,7 @@ class VSCDSequenceDataset(Dataset):
         if self.return_full_query:
             qry_ids_all: List[str] = item["qry_ids_all"]
             qry_ids_full = qry_ids_all[:: self.full_query_stride]
-            qry_ids_full = _merge_sampled_ids_into_full_ids(qry_ids_full, qry_ids)
+            qry_ids_full = _merge_sampled_ids_into_full_ids(qry_ids_full, qry_ids) # isn't qry_ids a subset of qry_ids_full???
             id_to_idx = {frame_id: i for i, frame_id in enumerate(qry_ids_full)}
 
             output.update(
