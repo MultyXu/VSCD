@@ -183,9 +183,13 @@ def our_batch_to_vscd_inputs(
         ``"last"`` — deterministic: last N//2 slots are query; first N//2 are ref.
         Use ``"last"`` at eval time when ``random_order_swap=False``.
     img_size:
-        Expected spatial size.  Frames that are already exactly ``img_size × img_size``
-        are **not** interpolated (the defensive resize only fires if the shape
-        doesn't match, e.g. during notebook experimentation).
+        Expected spatial size.  Frames must already be exactly
+        ``img_size × img_size`` — a mismatch raises immediately rather than
+        being silently resized.  If this fires, check the dataset config:
+        ``image_resolution=img_size`` and ``force_aspect_ratio=1`` must be set
+        (with ``aspect_ratio_range`` unset/``None`` on VSCD's
+        ``train_data``/``val_data`` block) so ``BaseCDDataset._finalize``
+        actually produces square frames.
 
     Returns
     -------
@@ -203,24 +207,13 @@ def our_batch_to_vscd_inputs(
     B, N, C, H, W = images.shape
     T = N // 2
 
-    # --- Defensive resize (no-op when the dataset is configured correctly) ---
-    if H != img_size or W != img_size:
-        images_4d = images.view(B * N, C, H, W)
-        images_4d = F.interpolate(images_4d, size=(img_size, img_size),
-                                  mode="bilinear", align_corners=False)
-        images = images_4d.view(B, N, C, img_size, img_size)
-        change_target = change_target.view(B * N, 1, H, W).float()
-        change_target = F.interpolate(change_target, size=(img_size, img_size),
-                                      mode="nearest")
-        change_target = change_target.view(B, N, img_size, img_size)
-        valid_mask = (
-            valid_mask.view(B * N, 1, H, W).float()
-        )
-        valid_mask = (
-            F.interpolate(valid_mask, size=(img_size, img_size), mode="nearest") > 0.5
-        )
-        valid_mask = valid_mask.view(B, N, img_size, img_size)
-        H, W = img_size, img_size
+    assert H == img_size and W == img_size, (
+        f"our_batch_to_vscd_inputs expected square {img_size}x{img_size} input, "
+        f"got {H}x{W}. Check the dataset config: image_resolution={img_size} and "
+        f"force_aspect_ratio=1 (with aspect_ratio_range unset/None for VSCD's "
+        f"train_data/val_data block) must be set so BaseCDDataset._finalize "
+        f"produces square frames."
+    )
 
     # --- SAM normalize: images are in [0, 1], convert to ImageNet stats ---
     mean = _SAM_MEAN.to(images.device, images.dtype)
