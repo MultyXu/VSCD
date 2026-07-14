@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 
 import torch
 import torch.nn as nn
+import torch.utils.checkpoint as torch_checkpoint
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
@@ -120,6 +121,10 @@ class TrainConfig:
     resume_optimizer: bool = False
     resume_epoch: bool = False
 
+    # Memory / gradient checkpointing
+    grad_checkpointing: bool = False
+    grad_checkpointing_feat: bool = False
+
 
 class VSCDSystem(nn.Module):
     """VSCDNet training model."""
@@ -166,6 +171,8 @@ class VSCDSystem(nn.Module):
         self.max_ref_cands_per_t = int(cfg.max_ref_cands_per_t)
         self.use_cf = bool(cfg.use_cf)
         self.use_csp = bool(cfg.use_csp)
+        self.grad_checkpointing = bool(getattr(cfg, "grad_checkpointing", False))
+        self.grad_checkpointing_feat = bool(getattr(cfg, "grad_checkpointing_feat", False))
 
     def _select_reference_candidates(
         self,
@@ -249,8 +256,18 @@ class VSCDSystem(nn.Module):
 
                     Er_bs = Er_tok[b, s].unsqueeze(0)
                     Er_map = self.matcher.tokens_to_map(Er_bs, self.patch_hw)
-                    Er_w, P_patch = self.matcher.forward_pair(Eq_map, Er_map)
-                    feat_ts = self.decoder.make_feat(Eq_map, Er_w)
+
+                    use_ckpt = self.grad_checkpointing and self.training and torch.is_grad_enabled()
+                    if use_ckpt and self.grad_checkpointing_feat:
+                        Er_w, P_patch = torch_checkpoint.checkpoint(
+                            self.matcher.forward_pair, Eq_map, Er_map, use_reentrant=False
+                        )
+                        feat_ts = torch_checkpoint.checkpoint(
+                            self.decoder.make_feat, Eq_map, Er_w, use_reentrant=False
+                        )
+                    else:
+                        Er_w, P_patch = self.matcher.forward_pair(Eq_map, Er_map)
+                        feat_ts = self.decoder.make_feat(Eq_map, Er_w)
 
                     if self.use_cf:
                         Cf = P_frame[b, t, s].view(1, 1, 1, 1)
@@ -288,7 +305,12 @@ class VSCDSystem(nn.Module):
                     )
 
                 fused_feat = numerator / (denominator + 1e-6)
-                logits = self.decoder.decode_1024(fused_feat, qry_rgb_bt)
+                if self.grad_checkpointing and self.training and torch.is_grad_enabled():
+                    logits = torch_checkpoint.checkpoint(
+                        self.decoder.decode_1024, fused_feat, qry_rgb_bt, use_reentrant=False
+                    )
+                else:
+                    logits = self.decoder.decode_1024(fused_feat, qry_rgb_bt)
                 logits_per_b.append(logits)
 
             logits_per_t.append(torch.cat(logits_per_b, dim=0))

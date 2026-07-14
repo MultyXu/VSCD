@@ -103,6 +103,9 @@ def make_vscd_cfg(**overrides) -> SimpleNamespace:
         grad_clip=1.0,
         amp=True,
         val_thr=0.5,
+        # Memory / gradient checkpointing
+        grad_checkpointing=False,
+        grad_checkpointing_feat=False,
         # Data (not used by VSCDSystem itself, but kept for consistency)
         data_root="/home/multyxu/Data/VSCD",
         split_train="train",
@@ -271,12 +274,13 @@ def vscd_logits_to_change_maps(
     N: int,
     qry_idx: List[List[int]],
     target_hw: Optional[Tuple[int, int]] = None,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+    return_logits: bool = True,
+) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
     """Convert ``outputs["Mfuse_logits"] (B, Tq, 1, H_pred, W_pred)`` to
     ``change_logits`` and ``change_prob`` in ``(B, N, H, W)`` format.
 
-    Query slots are scattered to their original positions; reference slots are
-    filled with large-negative logits (→ prob ≈ 0).
+    Query slots are scattered to their original positions; reference slots
+    predict ``prob ≈ 0`` (equivalent to a large-negative logit).
 
     Parameters
     ----------
@@ -285,10 +289,15 @@ def vscd_logits_to_change_maps(
     qry_idx:    Per-sample query slot indices, from :func:`our_batch_to_vscd_inputs`.
     target_hw:  Optional ``(H, W)`` to resize predictions to (e.g. ``(512, 512)``
                 for metric computation).  If None, keeps the model's output resolution.
+    return_logits:
+        If False, skip materializing the full ``(B, N, H, W)`` logits tensor
+        (only ``change_prob`` is built) — saves one full-resolution float
+        tensor per call. ``val_epoch`` only consumes ``change_prob``, so eval
+        callers should pass ``False``.
 
     Returns
     -------
-    change_logits   (B, N, H, W) float32
+    change_logits   (B, N, H, W) float32, or ``None`` if ``return_logits=False``
     change_prob     (B, N, H, W) float32 — sigmoid of change_logits
     """
     Mfuse = outputs["Mfuse_logits"]  # (B, Tq, 1, H_pred, W_pred)
@@ -303,14 +312,22 @@ def vscd_logits_to_change_maps(
     else:
         H_out, W_out = H_pred, W_pred
 
-    NEG_INF = torch.finfo(Mfuse.dtype).min
-    logits = Mfuse.new_full((B, N, H_out, W_out), NEG_INF)
+    if return_logits:
+        NEG_INF = torch.finfo(Mfuse.dtype).min
+        logits = Mfuse.new_full((B, N, H_out, W_out), NEG_INF)
+        for b in range(B):
+            for t, n in enumerate(qry_idx[b]):
+                logits[b, n] = Mfuse[b, t, 0]
+        prob = torch.sigmoid(logits)
+        return logits, prob
+
+    # Build change_prob directly without allocating a full logits tensor.
+    prob = Mfuse.new_zeros((B, N, H_out, W_out))
+    Mfuse_prob = torch.sigmoid(Mfuse)
     for b in range(B):
         for t, n in enumerate(qry_idx[b]):
-            logits[b, n] = Mfuse[b, t, 0]
-
-    prob = torch.sigmoid(logits)
-    return logits, prob
+            prob[b, n] = Mfuse_prob[b, t, 0]
+    return None, prob
 
 
 # ---------------------------------------------------------------------------
@@ -364,8 +381,11 @@ class VSCDEvalWrapper(nn.Module):
             qry_valid=vscd_in["qry_valid"],
         )
 
-        change_logits, change_prob = vscd_logits_to_change_maps(
+        # val_epoch only consumes change_prob; skip materializing the full
+        # (B,N,1024,1024) change_logits tensor to save eval-time VRAM.
+        _, change_prob = vscd_logits_to_change_maps(
             outputs, N, vscd_in["qry_idx"],
             target_hw=None,  # keep native 1024; metric resize happens in val_epoch
+            return_logits=False,
         )
-        return {"change_prob": change_prob, "change_logits": change_logits}
+        return {"change_prob": change_prob}
