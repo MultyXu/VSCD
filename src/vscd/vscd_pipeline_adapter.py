@@ -182,9 +182,16 @@ def our_batch_to_vscd_inputs(
     query_order:
         ``"auto"`` — per-sample: query slots are those where
         ``change_valid_mask[b,n].any()``.  Falls back to ``"last"`` if no valid
-        slot is found (e.g. all-invalid debug batch).
+        slot is found (e.g. all-invalid debug batch).  Only meaningful when
+        exactly one of the two sessions carries valid masks (e.g. VSCD, whose
+        reference session is all-invalid) — on datasets where *both* sessions
+        are labeled (e.g. HSSD_CD), every slot is "valid" and this mode
+        degenerates (``Tr=0``); use ``"first"``/``"last"`` explicitly instead.
         ``"last"`` — deterministic: last N//2 slots are query; first N//2 are ref.
         Use ``"last"`` at eval time when ``random_order_swap=False``.
+        ``"first"`` — deterministic: first N//2 slots are query; last N//2 are
+        ref.  The mirror image of ``"last"``, used to supervise/predict the
+        other session on datasets where both sessions carry real labels.
     img_size:
         Expected spatial size.  Frames must already be exactly
         ``img_size × img_size`` — a mismatch raises immediately rather than
@@ -232,6 +239,9 @@ def our_batch_to_vscd_inputs(
             if not q:
                 q = list(range(T, N))   # fallback: last T
             r = [n for n in range(N) if n not in set(q)]
+        elif query_order == "first":
+            q = list(range(T))
+            r = list(range(T, N))
         else:  # "last"
             q = list(range(T, N))
             r = list(range(T))
@@ -338,7 +348,17 @@ class VSCDEvalWrapper(nn.Module):
     """Wraps VSCDSystem for use in our eval pipeline.
 
     - Registered in MODEL_REGISTRY under ``"vscd"``.
-    - forward(images) assumes ``query_order="last"`` (eval with swap off).
+    - forward(images) assumes ``query_order="last"`` (eval with swap off), i.e.
+      only the last N//2 slots (the query session) get a real prediction; the
+      first N//2 (reference) slots predict prob≈0. This matches VSCD's native,
+      query-only contract and is the correct/fair mode for datasets like VSCD
+      where only the query session carries GT.
+    - ``two_way=True`` additionally runs the model with ``query_order="first"``
+      and merges the two passes so *both* sessions get a real prediction —
+      needed for datasets that label both sessions (e.g. HSSD_CD), so VSCD is
+      scored on equal footing with models (like VGGTOmegaCD) that predict every
+      frame. Each pass only fills its own query slots, so the union covers all
+      N slots with no overlap; when ``two_way=False`` behavior is unchanged.
     - Returns ``change_prob (B,N,H,W)`` and ``change_logits (B,N,H,W)`` at the
       model's native output resolution (1024×1024 for SAM ViT-B).
     - Metric-resolution downsampling (e.g. 1024→512) is applied centrally by
@@ -350,28 +370,34 @@ class VSCDEvalWrapper(nn.Module):
         vscd_system: nn.Module,
         num_frames_fixed: int = 8,
         img_size: int = 1024,
+        two_way: bool = False,
     ):
         super().__init__()
         self.vscd = vscd_system
         self.num_frames_fixed = num_frames_fixed
         self.img_size = img_size
+        self.two_way = two_way
 
-    def forward(self, images: torch.Tensor) -> Dict[str, torch.Tensor]:
+    def _run_direction(
+        self, images: torch.Tensor, query_order: str
+    ) -> torch.Tensor:
+        """Run one direction, returning ``change_prob (B, N, H, W)`` with only
+        that direction's query slots filled (all other slots are prob≈0)."""
         B, N, C, H, W = images.shape
-        # Build a dummy batch dict so the adapter can split ref/qry.
-        # At eval time random_order_swap=False → query is always the last N//2 slots.
+        T = N // 2
         dummy_target = images.new_zeros(B, N, H, W)
         dummy_valid  = images.new_zeros(B, N, H, W, dtype=torch.bool)
-        # Mark last T slots valid so query_order="last" path is taken.
-        T = N // 2
-        dummy_valid[:, T:] = True
+        if query_order == "first":
+            dummy_valid[:, :T] = True
+        else:  # "last"
+            dummy_valid[:, T:] = True
 
         batch = {
             "images":             images,
             "change_target":      dummy_target,
             "change_valid_mask":  dummy_valid,
         }
-        vscd_in = our_batch_to_vscd_inputs(batch, query_order="last",
+        vscd_in = our_batch_to_vscd_inputs(batch, query_order=query_order,
                                            img_size=self.img_size)
 
         outputs = self.vscd(
@@ -388,4 +414,18 @@ class VSCDEvalWrapper(nn.Module):
             target_hw=None,  # keep native 1024; metric resize happens in val_epoch
             return_logits=False,
         )
+        return change_prob
+
+    def forward(self, images: torch.Tensor) -> Dict[str, torch.Tensor]:
+        B, N, C, H, W = images.shape
+        T = N // 2
+
+        change_prob = self._run_direction(images, query_order="last")
+        if self.two_way:
+            # Union the two passes: each only fills its own query slots (the
+            # other half is prob≈0 in that pass), so a plain sum is exact.
+            change_prob_first = self._run_direction(images, query_order="first")
+            change_prob = change_prob.clone()
+            change_prob[:, :T] = change_prob_first[:, :T]
+
         return {"change_prob": change_prob}
