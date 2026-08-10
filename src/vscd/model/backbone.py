@@ -22,6 +22,7 @@ from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 @dataclass
@@ -38,6 +39,14 @@ class BackboneConfig:
     model_type: str = "vit_b"  # vit_b | vit_l | vit_h
     checkpoint: str = ""
     sam_root: Optional[str] = None
+    # SAM's pretrained checkpoints are always 1024x1024 (64x64 patch grid,
+    # patch_size=16 fixed for all variants). Setting this to something else
+    # bicubic-interpolates the loaded absolute pos_embed to the new patch grid
+    # at construction time -- see FrameBackboneSAM1.__init__. Must be a
+    # multiple of 16. rel_pos_h/rel_pos_w need no special handling: SAM's own
+    # get_rel_pos already linearly interpolates them on the fly at forward
+    # time regardless of this setting.
+    image_size: int = 1024
 
     # Paper setting: frozen SAM image encoder and trunk tokens.
     use_trunk_tokens: bool = True
@@ -206,6 +215,7 @@ class FrameBackboneSAM1(nn.Module):
         sam_model_registry = _import_sam_registry(cfg.sam_root)
         sam = sam_model_registry[cfg.model_type](checkpoint=cfg.checkpoint)
         self.encoder = sam.image_encoder
+        self._resize_pos_embed(int(cfg.image_size))
         self._freeze_encoder()
 
         if self.use_at:
@@ -218,6 +228,51 @@ class FrameBackboneSAM1(nn.Module):
                 mlp_ratio=float(cfg.mixer_mlp_ratio),
                 dropout=float(cfg.mixer_dropout),
             )
+
+    def _resize_pos_embed(self, image_size: int) -> None:
+        """Bicubic-interpolate SAM's absolute pos_embed to a non-1024 input.
+
+        SAM's checkpoint always ships a ``(1, 64, 64, D)`` absolute positional
+        embedding (pretrained at 1024x1024, patch_size=16 for every SAM
+        variant) that is added directly with no runtime resize -- the one
+        weight in the encoder that's actually resolution-fixed. Everything
+        else loads and works unchanged at any resolution: patch_embed is a
+        resolution-agnostic stride-16 conv, and rel_pos_h/rel_pos_w already
+        self-interpolate at forward time via SAM's own get_rel_pos.
+
+        No-ops when ``image_size == 1024`` (the pretrained default).
+
+        Technique validated against github.com/heyoeyo/muggled_sam's SAM v1
+        encoder (PositionEncoding._scale_to_patch_grid), which implements the
+        same idea for exactly this purpose (SAM resolution flexibility): cast
+        to float32 before interpolating and back after (precision safety
+        under bf16/fp16 autocast), and use antialias=True (matters
+        specifically for downsampling, our primary direction of interest).
+        Interpolated once here at construction time rather than per-forward
+        call (unlike muggled_sam, which supports live resolution switching) --
+        img_size is fixed for the lifetime of a training run, so caching the
+        resized parameter avoids repeated interpolation overhead every step.
+        """
+        pos_embed = getattr(self.encoder, "pos_embed", None)
+        if pos_embed is None:
+            return
+        if image_size % 16 != 0:
+            raise ValueError(
+                f"BackboneConfig.image_size must be a multiple of 16 (SAM's "
+                f"fixed patch size), got {image_size}"
+            )
+        target_grid = image_size // 16
+        if pos_embed.shape[1] == target_grid and pos_embed.shape[2] == target_grid:
+            return  # already the right size (e.g. image_size == 1024)
+
+        orig_dtype = pos_embed.dtype
+        pe = pos_embed.data.float().permute(0, 3, 1, 2)  # (1, D, 64, 64)
+        pe = F.interpolate(
+            pe, size=(target_grid, target_grid), mode="bicubic",
+            antialias=True, align_corners=False,
+        )
+        pe = pe.permute(0, 2, 3, 1).to(orig_dtype)  # (1, target_grid, target_grid, D)
+        self.encoder.pos_embed = nn.Parameter(pe, requires_grad=pos_embed.requires_grad)
 
     def _freeze_encoder(self) -> None:
         for param in self.encoder.parameters():

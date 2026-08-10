@@ -137,6 +137,7 @@ class VSCDSystem(nn.Module):
             model_type=cfg.model_type,
             checkpoint=cfg.sam_ckpt,
             sam_root=cfg.sam_root,
+            image_size=cfg.img_size,
             use_trunk_tokens=True,
             freeze_image_encoder=True,
             use_at=cfg.use_at,
@@ -155,7 +156,11 @@ class VSCDSystem(nn.Module):
             softmax_temp=cfg.softmax_temp,
         )
 
-        self.patch_hw = (cfg.patch_hw, cfg.patch_hw)
+        # Derived from img_size (patch_size is fixed at 16 for every SAM
+        # variant) rather than read from a separately-supplied cfg.patch_hw --
+        # avoids two knobs that must be kept in sync manually.
+        self.img_size = int(cfg.img_size)
+        self.patch_hw = (self.img_size // 16, self.img_size // 16)
         self.matcher = LocalPatchMatcher(
             PatchMatchConfig(
                 patch_hw=self.patch_hw,
@@ -237,7 +242,7 @@ class VSCDSystem(nn.Module):
             for b in range(B):
                 if qry_valid is not None and not bool(qry_valid[b, t].item()):
                     logits_per_b.append(
-                        torch.zeros(1, 1, 1024, 1024, device=qry_frames.device, dtype=P_frame.dtype)
+                        torch.zeros(1, 1, self.img_size, self.img_size, device=qry_frames.device, dtype=P_frame.dtype)
                     )
                     continue
 

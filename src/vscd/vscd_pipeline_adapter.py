@@ -71,8 +71,11 @@ def make_vscd_cfg(**overrides) -> SimpleNamespace:
         sam_ckpt=SAM_CKPT,
         # Architecture
         model_type="vit_b",
+        # img_size drives both the SAM backbone's pos_embed interpolation
+        # (BackboneConfig.image_size) and VSCDSystem's derived patch_hw
+        # (patch_hw = img_size // 16, SAM's patch_size is fixed at 16 for
+        # every variant) -- no separate patch_hw override needed/read.
         img_size=1024,
-        patch_hw=64,
         num_frames_fixed=8,
         backbone_chunk=2,
         use_at=True,

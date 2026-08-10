@@ -122,12 +122,16 @@ class UpsampleMaskHead(nn.Module):
     """
     Decode one fused change feature per query frame to a full-resolution logit mask.
 
+    Output resolution is patch_hw * 16 (4 doublings below, matching SAM's fixed
+    patch_size=16) -- 1024x1024 for the pretrained default patch_hw=(64, 64),
+    but generalizes to any configured input resolution via ChangeDecoderConfig.
+
     Inputs:
         feat_fuse: [B, C, H, W]
-        qry_rgb:   [B, 3, 1024, 1024]
+        qry_rgb:   [B, 3, patch_hw[0]*16, patch_hw[1]*16]
 
     Output:
-        logits:    [B, 1, 1024, 1024]
+        logits:    [B, 1, patch_hw[0]*16, patch_hw[1]*16]
     """
 
     def __init__(self, cfg: ChangeDecoderConfig):
@@ -173,14 +177,19 @@ class UpsampleMaskHead(nn.Module):
             raise ValueError(
                 f"Batch mismatch between feat_fuse and qry_rgb: {feat_fuse.shape[0]} vs {qry_rgb.shape[0]}"
             )
-        if tuple(qry_rgb.shape[-2:]) != (1024, 1024):
-            raise ValueError(f"qry_rgb must have spatial size (1024, 1024), got {tuple(qry_rgb.shape[-2:])}")
+        # Output resolution is derived from patch_hw (4 doublings below = x16 =
+        # patch_size) rather than hardcoded, so this generalizes to any
+        # configured input resolution -- see ChangeDecoderConfig.patch_hw.
+        out_h, out_w = self.cfg.patch_hw[0] * 16, self.cfg.patch_hw[1] * 16
+        if tuple(qry_rgb.shape[-2:]) != (out_h, out_w):
+            raise ValueError(f"qry_rgb must have spatial size ({out_h}, {out_w}), got {tuple(qry_rgb.shape[-2:])}")
 
         feat128 = F.interpolate(feat_fuse, scale_factor=2, mode="bilinear", align_corners=False)
         feat128 = self.up_64_128(feat128)
 
         feat256 = F.interpolate(feat128, scale_factor=2, mode="bilinear", align_corners=False)
-        qry_256 = F.interpolate(qry_rgb, size=(256, 256), mode="bilinear", align_corners=False)
+        inj_h, inj_w = self.cfg.patch_hw[0] * 4, self.cfg.patch_hw[1] * 4
+        qry_256 = F.interpolate(qry_rgb, size=(inj_h, inj_w), mode="bilinear", align_corners=False)
         feat256 = torch.cat([feat256, self.qproj_256(qry_256)], dim=1)
         feat256 = self.up_128_256(feat256)
 
