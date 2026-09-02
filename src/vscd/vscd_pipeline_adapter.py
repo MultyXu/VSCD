@@ -18,9 +18,12 @@ Usage
         our_batch_to_vscd_inputs,
         vscd_logits_to_change_maps,
         VSCDEvalWrapper,
-        SAM_ROOT,
-        SAM_CKPT,
     )
+
+``sam_root`` / ``sam_ckpt`` have no default here — every caller supplies them
+through its config (the repo ships SAM as a submodule at
+``third_party/segment-anything``). :func:`build_vscd_system` puts ``cfg.sam_root``
+on ``sys.path`` before importing VSCD, and raises a clear error if it is missing.
 """
 
 from __future__ import annotations
@@ -35,19 +38,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 # ---------------------------------------------------------------------------
-# Path bootstrap — add VSCD src + SAM so they are importable.
+# Path bootstrap — add VSCD src so it is importable. SAM is added later, from
+# ``cfg.sam_root`` (see ``_ensure_sam_importable`` / ``build_vscd_system``);
+# there is deliberately no default/guessed SAM path in this module.
 # ---------------------------------------------------------------------------
 _HERE = Path(__file__).resolve().parent
 
 _VSCD_SRC = _HERE / "src"
 if str(_VSCD_SRC) not in sys.path:
     sys.path.insert(0, str(_VSCD_SRC))
-
-SAM_ROOT = "/home/multyxu/Projects/segment-anything"
-SAM_CKPT = "/home/multyxu/Projects/segment-anything/checkpoints/sam_vit_b_01ec64.pth"
-
-if SAM_ROOT not in sys.path:
-    sys.path.insert(0, SAM_ROOT)
 
 # SAM mean/std used by the original VSCD dataset loader.
 _SAM_MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 1, 3, 1, 1)
@@ -63,12 +62,16 @@ def make_vscd_cfg(**overrides) -> SimpleNamespace:
     Our pipeline uses `num_frames_fixed=8` (8 ref + 8 qry = N=16).
     The original VSCD default is 32; we change it here.
 
-    All keys match the fields of `vscd.train.TrainConfig`.
+    All keys match the fields of `vscd.train.TrainConfig`. ``sam_root`` and
+    ``sam_ckpt`` have no usable default — pass them in via ``overrides`` (every
+    VSCD config sets them); :func:`build_vscd_system` raises if they are missing.
     """
     defaults = dict(
-        # SAM
-        sam_root=SAM_ROOT,
-        sam_ckpt=SAM_CKPT,
+        # SAM — no default; must be supplied by the caller's config. sam_root
+        # points at a segment-anything checkout (the repo ships one as a
+        # submodule at third_party/segment-anything); sam_ckpt at the ViT-B .pth.
+        sam_root=None,
+        sam_ckpt=None,
         # Architecture
         model_type="vit_b",
         # img_size drives both the SAM backbone's pos_embed interpolation
@@ -110,7 +113,7 @@ def make_vscd_cfg(**overrides) -> SimpleNamespace:
         grad_checkpointing=False,
         grad_checkpointing_feat=False,
         # Data (not used by VSCDSystem itself, but kept for consistency)
-        data_root="/home/multyxu/Data/VSCD",
+        data_root="./Data/VSCD",
         split_train="train",
         split_val="test",
         batch_size=1,
@@ -133,6 +136,23 @@ def make_vscd_cfg(**overrides) -> SimpleNamespace:
 # Build VSCDSystem
 # ---------------------------------------------------------------------------
 
+def _ensure_sam_importable(sam_root: Optional[str]) -> None:
+    """Put a segment-anything checkout on ``sys.path`` so ``import segment_anything`` works.
+
+    No default is guessed: the repo ships SAM as a submodule at
+    ``third_party/segment-anything`` and every VSCD config sets ``sam_root``
+    (and ``sam_ckpt``) explicitly, so a missing value is a config error.
+    """
+    if not sam_root:
+        raise ValueError(
+            "VSCD needs `sam_root` set to a segment-anything checkout — the repo "
+            "ships one as a submodule at third_party/segment-anything. Add "
+            "`sam_root` and `sam_ckpt` to the VSCD model config block."
+        )
+    if sam_root not in sys.path:
+        sys.path.insert(0, sam_root)
+
+
 def build_vscd_system(
     cfg: SimpleNamespace,
     device: torch.device,
@@ -141,7 +161,8 @@ def build_vscd_system(
     """Instantiate VSCDSystem and optionally load a checkpoint.
 
     Args:
-        cfg:    namespace from :func:`make_vscd_cfg`.
+        cfg:    namespace from :func:`make_vscd_cfg`. Must carry ``sam_root``
+                and ``sam_ckpt`` (no defaults — supplied via config).
         device: target device.
         ckpt:   path to a VSCD-format checkpoint dict or a bare state_dict.
                 If None, the model is freshly initialised (SAM backbone loaded
@@ -150,6 +171,12 @@ def build_vscd_system(
     Returns:
         VSCDSystem on *device*.
     """
+    _ensure_sam_importable(getattr(cfg, "sam_root", None))
+    if not getattr(cfg, "sam_ckpt", None):
+        raise ValueError(
+            "VSCD needs `sam_ckpt` set to the SAM ViT-B checkpoint (.pth). Add "
+            "`sam_ckpt` to the VSCD model config block."
+        )
     from vscd.train import VSCDSystem, load_ckpt
 
     model = VSCDSystem(cfg).to(device)
