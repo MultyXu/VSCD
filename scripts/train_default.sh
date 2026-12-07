@@ -16,10 +16,6 @@ SAM_ROOT=${SAM_ROOT:-/path/to/segment-anything}
 SAM_CKPT=${SAM_CKPT:-/path/to/sam_vit_b_01ec64.pth}
 OUT_BASE=${OUT_BASE:-./runs}
 
-DATA_ROOT=/home/multyxu/Data/VSCD
-SAM_ROOT=/home/multyxu/Projects/segment-anything
-SAM_CKPT=/home/multyxu/Projects/segment-anything/checkpoints/sam_vit_b_01ec64.pth
-
 python -m vscd.train \
   --data_root "${DATA_ROOT}" \
   --sam_root "${SAM_ROOT}" \
